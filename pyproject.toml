@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-route-check"
-version = "0.1.0"
+version = "0.2.0"
 description = "Verify OpenAI-compatible LLM routes with a real chat call; a catalog listing never proves a model is callable."
 readme = "README.md"
 license = { text = "MIT" }
