@@ -17,7 +17,7 @@ never printed.
 ## Install
 
 ```bash
-pip install llm-route-check        # once published to PyPI
+pip install llm-route-check
 # or run from a clone:
 git clone https://github.com/Calistaa113/llm-route-check
 cd llm-route-check
