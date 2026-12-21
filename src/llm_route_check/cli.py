@@ -23,13 +23,15 @@ import urllib.request
 DEFAULT_PROMPT = "Reply with exactly: OK"
 
 
-def _request(url: str, api_key: str | None, payload: dict | None, timeout: float):
+def _request(url, api_key, payload, timeout, headers=None, bearer=True):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     req.add_header("Content-Type", "application/json")
-    req.add_header("User-Agent", "llm-route-check/0.1.0")
-    if api_key:
+    req.add_header("User-Agent", "llm-route-check/0.2.0")
+    if api_key and bearer:
         req.add_header("Authorization", f"Bearer {api_key}")
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
     started = time.monotonic()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -100,6 +102,93 @@ def ping_model(
     return result
 
 
+def _anthropic_headers(api_key):
+    headers = {"anthropic-version": "2023-06-01"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    return headers
+
+
+def list_models_anthropic(base_url, api_key, timeout):
+    status, elapsed, body = _request(
+        base_url.rstrip("/") + "/models", api_key, None, timeout,
+        headers=_anthropic_headers(api_key), bearer=False,
+    )
+    result = {"status": status, "elapsed_s": round(elapsed, 3), "models": []}
+    if status == 200:
+        try:
+            data = json.loads(body)
+            result["models"] = [m.get("id") for m in data.get("data", [])]
+        except json.JSONDecodeError:
+            result["error"] = "models response was not valid JSON"
+    else:
+        result["error"] = body[:300]
+    return result
+
+
+def ping_model_anthropic(base_url, api_key, model, prompt, max_tokens, timeout):
+    """Ping an Anthropic-format /messages endpoint (some gateways only
+    serve chat there; their OpenAI surface may be blocked or absent)."""
+    payload = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    status, elapsed, body = _request(
+        base_url.rstrip("/") + "/messages", api_key, payload, timeout,
+        headers=_anthropic_headers(api_key), bearer=False,
+    )
+    result = {"model": model, "status": status,
+              "elapsed_s": round(elapsed, 3), "ok": False}
+    if status == 200:
+        try:
+            data = json.loads(body)
+            text = "".join(
+                block.get("text", "")
+                for block in data.get("content", [])
+                if block.get("type") == "text"
+            )
+            result["ok"] = bool(text.strip())
+            result["reply_preview"] = text.strip()[:120]
+            result["usage"] = data.get("usage")
+            if not result["ok"]:
+                result["error"] = "HTTP 200 but no text content block"
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            result["error"] = "messages response did not match the Anthropic shape"
+    else:
+        result["error"] = body[:300]
+    return result
+
+
+def check_route(base_url, api_key, models, fmt, prompt, max_tokens, timeout):
+    if fmt == "anthropic":
+        catalog = list_models_anthropic(base_url, api_key, timeout)
+        pings = [ping_model_anthropic(base_url, api_key, m, prompt,
+                                      max_tokens, timeout) for m in models]
+    else:
+        catalog = list_models(base_url, api_key, timeout)
+        pings = [ping_model(base_url, api_key, m, prompt,
+                            max_tokens, timeout) for m in models]
+    return {"base_url": base_url, "format": fmt,
+            "catalog": catalog, "pings": pings}
+
+
+def load_config(path):
+    """Config: {"routes": [{"name", "base_url", "api_key_env",
+    "format": "openai"|"anthropic", "models": [...]}]}"""
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    routes = data.get("routes")
+    if not isinstance(routes, list) or not routes:
+        raise ValueError("config must contain a non-empty 'routes' list")
+    for route in routes:
+        if not route.get("base_url"):
+            raise ValueError("every route needs a base_url")
+        if route.get("format", "openai") not in ("openai", "anthropic"):
+            raise ValueError(f"unknown format: {route.get('format')!r}")
+    return routes
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="llm-route-check",
@@ -110,8 +199,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--base-url",
-        required=True,
-        help="API base URL, e.g. https://api.example.com/v1",
+        help="API base URL, e.g. https://api.example.com/v1 "
+        "(not needed with --config)",
+    )
+    parser.add_argument(
+        "--format",
+        choices=["openai", "anthropic"],
+        default="openai",
+        help="Wire format: OpenAI /chat/completions (default) or "
+        "Anthropic /messages.",
+    )
+    parser.add_argument(
+        "--config",
+        help="JSON file with a 'routes' list to check many providers "
+        "in one run. Each route: name, base_url, api_key_env, "
+        "format, models.",
     )
     parser.add_argument(
         "--api-key-env",
@@ -132,43 +234,64 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON only.")
     args = parser.parse_args(argv)
 
-    api_key = os.environ.get(args.api_key_env) or None
-    report: dict = {"base_url": args.base_url}
-    report["catalog"] = list_models(args.base_url, api_key, args.timeout)
-    report["pings"] = [
-        ping_model(
-            args.base_url, api_key, model, args.prompt, args.max_tokens, args.timeout
+    if args.config:
+        try:
+            routes = load_config(args.config)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            parser.error(f"bad config: {exc}")
+    elif args.base_url:
+        routes = [{
+            "name": args.base_url,
+            "base_url": args.base_url,
+            "api_key_env": args.api_key_env,
+            "format": args.format,
+            "models": args.model,
+        }]
+    else:
+        parser.error("either --base-url or --config is required")
+
+    reports = []
+    for route in routes:
+        api_key = os.environ.get(route.get("api_key_env") or "LLM_API_KEY") or None
+        report = check_route(
+            route["base_url"], api_key, route.get("models") or [],
+            route.get("format", "openai"), args.prompt,
+            args.max_tokens, args.timeout,
         )
-        for model in args.model
-    ]
+        report["name"] = route.get("name") or route["base_url"]
+        reports.append(report)
 
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(reports if args.config else reports[0], indent=2))
     else:
-        catalog = report["catalog"]
-        print(
-            f"catalog: HTTP {catalog['status']} in {catalog['elapsed_s']}s, "
-            f"{len(catalog['models'])} model(s)"
-        )
-        for model_id in catalog["models"]:
-            print(f"  - {model_id}")
-        if catalog.get("error"):
-            print(f"  error: {catalog['error']}")
-        for ping in report["pings"]:
-            mark = "OK " if ping["ok"] else "FAIL"
-            line = (
-                f"[{mark}] {ping['model']}: HTTP {ping['status']} "
-                f"in {ping['elapsed_s']}s"
+        for report in reports:
+            if args.config:
+                print(f"== {report['name']} ({report['format']}) ==")
+            catalog = report["catalog"]
+            print(
+                f"catalog: HTTP {catalog['status']} in "
+                f"{catalog['elapsed_s']}s, {len(catalog['models'])} model(s)"
             )
-            if ping.get("reply_preview"):
-                line += f" -> {ping['reply_preview']!r}"
-            print(line)
-            if ping.get("error"):
-                print(f"       {ping['error']}")
+            for model_id in catalog["models"]:
+                print(f"  - {model_id}")
+            if catalog.get("error"):
+                print(f"  error: {catalog['error']}")
+            for ping in report["pings"]:
+                mark = "OK " if ping["ok"] else "FAIL"
+                line = (
+                    f"[{mark}] {ping['model']}: HTTP {ping['status']} "
+                    f"in {ping['elapsed_s']}s"
+                )
+                if ping.get("reply_preview"):
+                    line += f" -> {ping['reply_preview']!r}"
+                print(line)
+                if ping.get("error"):
+                    print(f"       {ping['error']}")
 
-    if args.model:
-        return 0 if all(p["ok"] for p in report["pings"]) else 1
-    return 0 if report["catalog"]["status"] == 200 else 1
+    pinged = [p for r in reports for p in r["pings"]]
+    if pinged:
+        return 0 if all(p["ok"] for p in pinged) else 1
+    return 0 if all(r["catalog"]["status"] == 200 for r in reports) else 1
 
 
 if __name__ == "__main__":
