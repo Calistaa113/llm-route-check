@@ -17,7 +17,7 @@ never printed.
 ## Install
 
 ```bash
-pip install llm-route-check
+pip install llm-route-check        # once published to PyPI
 # or run from a clone:
 git clone https://github.com/Calistaa113/llm-route-check
 cd llm-route-check
@@ -60,6 +60,30 @@ llm-route-check --base-url https://api.example.com/v1 \
 
 Options: `--prompt`, `--max-tokens` (default 512; raise it for reasoning
 models), `--timeout`, `--api-key-env` (default `LLM_API_KEY`).
+
+Anthropic-format endpoints (`/v1/messages`) are supported too — some
+gateways only serve chat there while their OpenAI surface is blocked:
+
+```bash
+llm-route-check --base-url https://api.example.com/v1 \
+  --format anthropic --model some-model
+```
+
+Check many providers in one run from a config file:
+
+```bash
+llm-route-check --config routes.json
+```
+
+```json
+{"routes": [
+  {"name": "provider-a", "base_url": "https://a.example.com/v1",
+   "api_key_env": "A_API_KEY", "models": ["model-1", "model-2"]},
+  {"name": "provider-b", "base_url": "https://b.example.com/v1",
+   "api_key_env": "B_API_KEY", "format": "anthropic",
+   "models": ["model-3"]}
+]}
+```
 
 ## Why
 
